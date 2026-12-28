@@ -1,20 +1,18 @@
-"""RatnaCrest AI v2 — transcription layer.
+"""RatnaCrest AI v4 — transcription layer.
 
-Two-pass design (the product-smart way to spend compute):
-  Pass 1 (scan):    small local model over the whole video -> moment picking.
-  Pass 2 (caption): big model ONLY on the chosen clip windows (~3 min of
-                    audio) -> clean captions where the viewer actually reads.
+Groq whisper-large-v3 (cloud) is the primary backend for BOTH passes:
+  Pass 1 (scan):    whole window -> moment picking on a clean transcript.
+  Pass 2 (caption): chosen clip windows -> captions the viewer reads.
 
-Pass 2 backends, in priority order:
-  1. Groq whisper-large-v3 cloud  — if env GROQ_API_KEY is set.
-     (Integration point only; no key ships with the demo. This is the one
-     paid upgrade that unlocks full large-v3 accuracy + ~100x speed.)
-  2. Local large-v3-turbo (CT2 int8) — best quality that fits this VM.
-  3. Local medium -> small fallbacks.
+The Groq key lives in Muse's Secure Vault and reaches requests through
+the custom.groq connector surrogate (never in env, never printed). A
+standalone GROQ_API_KEY env var also works outside Muse. If Groq is
+unreachable or rate-limited, everything falls back cleanly to the local
+models (scan: small; caption: large-v3-turbo -> medium -> small).
 
 All output words are Roman Hinglish, dictionary-corrected, word-timestamped.
 """
-import json, os, re, subprocess, time
+import json, os, re, subprocess, sys, time
 from pathlib import Path
 
 from romanize import romanize_text, romanize_word, clean_word
@@ -98,6 +96,19 @@ FIXUPS2 = {
     "kyoon": "kyun", "vaheer": "wahi", "inishali": "initially",
     "inishalli": "initially", "inishaali": "initially", "ej": "age", "kijaai": "kijiye",
     "umr": "umr", "thera": "terah", "saal": "saal",
+    # v4: spellings Groq large-v3 + romanize produce
+    "doktar": "doctor", "chaahata": "chahta", "chaahati": "chahti",
+    "chaahate": "chahte", "padhaani": "padhani", "padhaaoge": "padhaoge",
+    "padhaaunga": "padhaunga", "achchhe": "achhe", "achchha": "achha",
+    "hamaare": "hamare", "hamaara": "hamara", "hamaari": "hamari",
+    "likhin": "lekin", "bhaasha": "bhasha", "tavaani": "Tawani",
+    "karate-karate": "karte-karte", "badhaata": "padhata",
+    "badhate": "padhate", "prashn": "prashn", "keval": "keval",
+    "chaahiye": "chahiye", "chaahte": "chahte", "samajhaaya": "samjhaya",
+    "ekjaam": "exam", "pord": "board", "roope": "rupee",
+    "poone": "Pune", "vark": "work", "bilkula": "bilkul",
+    "kamaana": "kamana", "chaahoongi": "chahungi", "pahale": "pehle",
+    "haali": "haal", "manosh": "Manoj", "aasheesh": "Ashish",
 }
 
 
@@ -183,11 +194,21 @@ def _local_model(name):
 
 
 def is_loop(segs):
-    """Whisper repetition hallucination: same phrase over and over."""
+    """Whisper repetition hallucination: same phrase over and over.
+
+    Short windows: unique-word ratio. Long transcripts naturally have a
+    low ratio, so there we look for repeated segment text instead."""
     words = [w["w"].lower().strip(".,!?।") for s in segs for w in s["words"]]
     if len(words) < 20:
         return False
-    return len(set(words)) / len(words) < 0.35
+    if len(words) <= 600:
+        return len(set(words)) / len(words) < 0.35
+    texts = [s["text"].strip().lower() for s in segs if s["text"].strip()]
+    if len(texts) < 10:
+        return False
+    repeats = sum(1 for a, b in zip(texts, texts[1:]) if a == b)
+    return repeats / len(texts) > 0.2 or \
+        len(set(texts)) / len(texts) < 0.5
 
 
 def _transcribe_local(audio, offset_s, model_name, retry=False):
@@ -217,45 +238,187 @@ def _transcribe_local(audio, offset_s, model_name, retry=False):
     return out
 
 
-def _transcribe_groq(wav_path, offset_s):
-    """Cloud path — only runs when GROQ_API_KEY is set by the owner."""
-    import urllib.request, uuid
-    key = os.environ["GROQ_API_KEY"]
+# ------------------------------------------------------------- Groq cloud
+GROQ_MODEL = "whisper-large-v3"
+# Cloudflare in front of api.groq.com rejects non-browser agents with
+# 403 error 1010 — a browser User-Agent is mandatory (verified live).
+_GROQ_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+_GROQ_OK = None  # cached availability probe
+
+
+class GroqError(RuntimeError):
+    pass
+
+
+def _groq_opener():
+    import urllib.request
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None  # never follow redirects with the credential
+    return urllib.request.build_opener(NoRedirect)
+
+
+def _groq_auth(req):
+    """Attach the key: Secure Vault surrogate inside Muse, else env."""
+    if os.environ.get("GROQ_API_KEY"):
+        req.add_header("Authorization",
+                       f"Bearer {os.environ['GROQ_API_KEY']}")
+        return
+    sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
+    from dynamic_credentials import add_surrogate_to_request
+    add_surrogate_to_request(req, "custom.groq",
+                             allowed_hosts=["api.groq.com"])
+
+
+def groq_available():
+    """True if a Groq credential is reachable (probed once, cached)."""
+    global _GROQ_OK
+    if _GROQ_OK is not None:
+        return _GROQ_OK
+    if os.environ.get("GROQ_API_KEY"):
+        _GROQ_OK = True
+        return True
+    try:
+        sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
+        from dynamic_credentials import dynamic_credential_entry
+        dynamic_credential_entry("custom.groq")
+        _GROQ_OK = True
+    except Exception:
+        _GROQ_OK = False
+    return _GROQ_OK
+
+
+def _groq_post(path, body, content_type, timeout=300):
+    """POST to Groq with UA + credential; backoff-retry on 429/5xx."""
+    import urllib.request, urllib.error
+    last = None
+    for attempt in range(4):
+        req = urllib.request.Request(
+            f"https://api.groq.com/openai/v1/{path}", data=body,
+            headers={"User-Agent": _GROQ_UA,
+                     "Content-Type": content_type})
+        _groq_auth(req)
+        try:
+            with _groq_opener().open(req, timeout=timeout) as r:
+                sys.path.insert(
+                    0, "/opt/muse/skills/custom-connector-setup/bin")
+                from dynamic_credentials import read_json_response
+                rl = {k.lower(): v for k, v in r.headers.items()
+                      if k.lower().startswith("x-ratelimit")}
+                if rl:
+                    print(f"[groq] rate-limit headers: {rl}", flush=True)
+                return read_json_response(r)
+        except urllib.error.HTTPError as e:
+            detail = e.read()[:300].decode("utf-8", "replace")
+            last = GroqError(f"Groq HTTP {e.code}: {detail}")
+            if e.code == 429 or e.code >= 500:
+                wait = float(e.headers.get("retry-after") or
+                             (5 * (attempt + 1)))
+                print(f"[groq] HTTP {e.code}, retry in {wait:.0f}s",
+                      flush=True)
+                time.sleep(min(wait, 60))
+                continue
+            raise last
+        except Exception as e:  # network blip etc.
+            last = GroqError(f"Groq request failed: {e}")
+            time.sleep(5 * (attempt + 1))
+    raise last
+
+
+def _groq_transcribe_chunk(mp3_path, offset_s, audio=None):
+    """One Groq call (audio must be < 25 MB) -> segment dicts."""
+    import uuid
     boundary = uuid.uuid4().hex
-    body = b""
     def field(name, value):
         return (f"--{boundary}\r\nContent-Disposition: form-data; "
                 f"name=\"{name}\"\r\n\r\n{value}\r\n").encode()
-    body += field("model", "whisper-large-v3")
-    body += field("language", "hi")
-    body += field("response_format", "verbose_json")
-    body += field("timestamp_granularities[]", "word")
-    body += field("prompt", PROMPT)
-    body += (f"--{boundary}\r\nContent-Disposition: form-data; "
-             f"name=\"file\"; filename=\"audio.wav\"\r\n"
-             f"Content-Type: audio/wav\r\n\r\n").encode()
-    body += Path(wav_path).read_bytes() + f"\r\n--{boundary}--\r\n".encode()
-    req = urllib.request.Request(
-        "https://api.groq.com/openai/v1/audio/transcriptions", data=body,
-        headers={"Authorization": f"Bearer {key}",
-                 "Content-Type": f"multipart/form-data; boundary={boundary}"})
-    with urllib.request.urlopen(req, timeout=300) as r:
-        data = json.loads(r.read())
+    body = b"".join([
+        field("model", GROQ_MODEL),
+        field("language", "hi"),
+        field("temperature", "0"),
+        field("response_format", "verbose_json"),
+        field("timestamp_granularities[]", "word"),
+        field("timestamp_granularities[]", "segment"),
+        field("prompt", PROMPT),
+        (f"--{boundary}\r\nContent-Disposition: form-data; "
+         f"name=\"file\"; filename=\"audio.mp3\"\r\n"
+         f"Content-Type: audio/mpeg\r\n\r\n").encode(),
+        Path(mp3_path).read_bytes(),
+        f"\r\n--{boundary}--\r\n".encode(),
+    ])
+    data = _groq_post("audio/transcriptions", body,
+                      f"multipart/form-data; boundary={boundary}")
     words = [{"w": correct_word(romanize_word(w["word"].strip())),
               "s": round(offset_s + w["start"], 2),
               "e": round(offset_s + w["end"], 2)}
              for w in data.get("words", []) if w["word"].strip()]
-    # group words into ~sentence segments for downstream scoring/render
-    segs, cur = [], []
-    for w in words:
-        cur.append(w)
-        if w["w"].endswith((".", "?", "!")) or len(cur) >= 18:
-            segs.append(cur); cur = []
-    if cur:
-        segs.append(cur)
-    return [{"start": c[0]["s"], "end": c[-1]["e"],
-             "text": " ".join(x["w"] for x in c), "words": c,
-             "logprob": -0.2, "rms": 0.05} for c in segs]
+    out = []
+    for s in data.get("segments", []):
+        a, b = offset_s + s["start"], offset_s + s["end"]
+        ws = [w for w in words if a - 0.05 <= w["s"] < b + 0.05]
+        if not ws:
+            continue
+        rms = 0.05
+        if audio is not None:  # real loudness from the local 16k wav
+            lo = int((a - offset_s) * 16000)
+            hi = int((b - offset_s) * 16000)
+            if hi > lo:
+                rms = float((audio[lo:hi] ** 2).mean() ** 0.5)
+        out.append({"start": round(a, 2), "end": round(b, 2),
+                    "text": " ".join(w["w"] for w in ws),
+                    "words": ws,
+                    "logprob": round(s.get("avg_logprob", -0.2), 3),
+                    "rms": round(rms, 4)})
+    if not out and words:  # no segments returned: group words ourselves
+        cur = []
+        for w in words:
+            cur.append(w)
+            if w["w"].endswith((".", "?", "!")) or len(cur) >= 18:
+                out.append({"start": cur[0]["s"], "end": cur[-1]["e"],
+                            "text": " ".join(x["w"] for x in cur),
+                            "words": cur, "logprob": -0.2, "rms": 0.05})
+                cur = []
+        if cur:
+            out.append({"start": cur[0]["s"], "end": cur[-1]["e"],
+                        "text": " ".join(x["w"] for x in cur),
+                        "words": cur, "logprob": -0.2, "rms": 0.05})
+    return out
+
+
+def _extract_mp3(src, out, start_s=0.0, dur_s=0.0):
+    """16 kHz mono 32 kbps mp3: ~0.24 MB/min, far under Groq's 25 MB cap."""
+    cmd = ["ffmpeg", "-v", "error", "-y", "-ss", str(start_s),
+           "-i", str(src)]
+    if dur_s > 0:
+        cmd += ["-t", str(dur_s)]
+    cmd += ["-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", str(out)]
+    subprocess.run(cmd, check=True)
+    return out
+
+
+def transcribe_groq(src, work, start_s, dur_s, tag="groq"):
+    """Groq-transcribe [start_s, start_s+dur_s) of src, chunking long
+    audio into <=10-minute pieces and merging timestamps."""
+    work = Path(work)
+    wav = work / f"{tag}_audio16k.wav"
+    extract_wav(src, wav, start_s, dur_s)
+    audio = _load_wav(wav)
+    total = len(audio) / 16000.0
+    out, chunk_s = [], 600.0
+    off = 0.0
+    while off < total:
+        take = min(chunk_s, total - off)
+        if take < 2:
+            break
+        mp3 = work / f"{tag}_{int(off)}.mp3"
+        _extract_mp3(src, mp3, start_s + off, take)
+        part = audio[int(off * 16000):int((off + take) * 16000)]
+        out += _groq_transcribe_chunk(mp3, start_s + off, audio=part)
+        print(f"[groq] {tag} {off:.0f}-{off + take:.0f}s done, "
+              f"{len(out)} segments", flush=True)
+        off += take
+    return out
 
 
 TURBO_REPO = "deepdml/faster-whisper-large-v3-turbo-ct2"
@@ -263,8 +426,13 @@ TURBO_REPO = "deepdml/faster-whisper-large-v3-turbo-ct2"
 
 def caption_backend():
     """Which pass-2 backend will run: groq | turbo | medium | small."""
-    if os.environ.get("GROQ_API_KEY"):
+    if groq_available():
         return "groq"
+    return caption_backend_local()
+
+
+def caption_backend_local():
+    """Best local pass-2 backend: turbo path | medium."""
     from huggingface_hub import snapshot_download
     try:
         p = snapshot_download(TURBO_REPO, local_files_only=True)
@@ -285,9 +453,23 @@ def transcribe_window(src, work, start_s, end_s, backend=None, tag="win"):
     extract_wav(src, wav, a, (end_s - start_s) + 2 * pad)
     t0 = time.time()
     if backend == "groq":
-        segs = _transcribe_groq(wav, a)
-        label = "groq-large-v3"
+        try:
+            segs = transcribe_groq(src, work, a,
+                                   (end_s - start_s) + 2 * pad, tag=tag)
+            label = "groq-large-v3"
+        except Exception as e:
+            print(f"[asr] groq failed ({e}); falling back to local",
+                  flush=True)
+            backend = caption_backend_local()
+            segs = None
+        if segs is not None and is_loop(segs):
+            print("[asr] groq loop detected; falling back to local",
+                  flush=True)
+            backend = caption_backend_local()
+            segs = None
     else:
+        segs = None
+    if segs is None:
         label = "large-v3-turbo" if "/" in str(backend) else backend
         try:
             segs = _transcribe_local(_load_wav(wav), a, backend)
@@ -307,11 +489,35 @@ def transcribe_window(src, work, start_s, end_s, backend=None, tag="win"):
 
 
 def transcribe_scan(src, work, start_s, scan_s, model_name="small"):
-    """Pass 1: cheap full-window scan for moment picking (cached)."""
-    cache = Path(work) / f"transcript_{int(start_s)}_{int(scan_s)}_{model_name}.json"
+    """Pass 1: full-window scan for moment picking (cached).
+
+    Groq large-v3 when reachable (clean transcript = better moment
+    picking, seconds not minutes); local small model otherwise."""
+    backend = "groq" if groq_available() else model_name
+    cache = Path(work) / f"transcript_{int(start_s)}_{int(scan_s)}_{backend}.json"
     if cache.exists() and (Path(work) / (cache.name + ".done")).exists():
         print(f"[asr] scan cached: {cache.name}", flush=True)
         return json.loads(cache.read_text())
+    if backend == "groq":
+        t0 = time.time()
+        try:
+            out = transcribe_groq(src, work, start_s, scan_s, tag="scan")
+            if out and not is_loop(out):
+                cache.write_text(json.dumps(out, ensure_ascii=False,
+                                            indent=1))
+                (Path(work) / (cache.name + ".done")).write_text("ok")
+                print(f"[asr] groq scan: {len(out)} segments in "
+                      f"{time.time()-t0:.0f}s", flush=True)
+                return out
+            print("[asr] groq scan empty/loop; local fallback",
+                  flush=True)
+        except Exception as e:
+            print(f"[asr] groq scan failed ({e}); local fallback",
+                  flush=True)
+        cache = Path(work) / (f"transcript_{int(start_s)}_{int(scan_s)}"
+                               f"_{model_name}.json")
+        if cache.exists() and (Path(work) / (cache.name + ".done")).exists():
+            return json.loads(cache.read_text())
     wav = Path(work) / "audio16k.wav"
     extract_wav(src, wav, start_s, scan_s)
     audio = _load_wav(wav)

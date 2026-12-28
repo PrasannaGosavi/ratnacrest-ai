@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""RatnaCrest AI v3 — auto-clipping engine for Indian creators.
+"""RatnaCrest AI v4 — auto-clipping engine for Indian creators.
 
 One long Hindi/Hinglish video in -> ready-to-post vertical Shorts out,
 edited like a human did them: silence-cut, punch-in zooms, shot-aware
 reframing, ducked music bed, house karaoke captions.
 
 Two-pass ASR: cheap small-model scan picks moments; a big model
-(large-v3-turbo local, or Groq large-v3 if GROQ_API_KEY is set)
+(Groq whisper-large-v3 cloud, local large-v3-turbo fallback)
 re-transcribes only the chosen windows for clean captions.
 
 Usage:
   ~/workspace/.fwvenv/bin/python3 engine.py <video-file-or-youtube-url>
       [--clips 4] [--scan-minutes 15] [--start-minute 8]
-      [--layout stack|split|centre|blur] [--out output-v3/] [--no-music]
+      [--layout stack|split|centre|blur] [--out output-v4/] [--no-music]
 """
 import argparse, json, re, subprocess, sys, time
 from pathlib import Path
@@ -189,8 +189,10 @@ def _clause(words, max_words=8):
             break
     hook = " ".join(correct_word(x) for x in w[:cut]).strip(" ,।")
     toks = hook.lower().split()
-    if len(toks) < 3 or len(set(toks)) < len(toks) * 0.7:
+    if len(toks) < 4 or len(set(toks)) < len(toks) * 0.7:
         return None  # fragment or stutter ("sabse hain, sabse hain")
+    if toks[-1].strip(".,!?") in DANGLING or toks[-1].isdigit():
+        return None  # dangling ending ("Ham ek 10", "...kisi poone ki")
     return hook[:1].upper() + hook[1:]
 
 
@@ -235,7 +237,7 @@ def run(source, clips=4, scan_minutes=0, start_minute=0, layout="stack",
             progress(stage, pct, msg)
     t_start = time.time()
     work = HERE / "work"; work.mkdir(exist_ok=True)
-    outdir = Path(out) if out else HERE / "output-v3"
+    outdir = Path(out) if out else HERE / "output-v4"
     outdir.mkdir(parents=True, exist_ok=True)
 
     say("ingest", 5)
@@ -243,7 +245,7 @@ def run(source, clips=4, scan_minutes=0, start_minute=0, layout="stack",
     dur, w, h = probe(src)
     print(f"[source] {src.name} {dur/60:.1f} min {w}x{h}", flush=True)
 
-    say("scan", 15, "poora video sun raha hai (fast model)")
+    say("scan", 15, "poora video sun raha hai (Groq large-v3)")
     segs = asr.transcribe_scan(src, work, start_minute * 60,
                                scan_minutes * 60, "small")
     if not segs:
@@ -313,7 +315,7 @@ def run(source, clips=4, scan_minutes=0, start_minute=0, layout="stack",
 
 
 def main():
-    ap = argparse.ArgumentParser(description="RatnaCrest AI v3")
+    ap = argparse.ArgumentParser(description="RatnaCrest AI v4")
     ap.add_argument("source", help="local video file or YouTube URL")
     ap.add_argument("--clips", type=int, default=4)
     ap.add_argument("--scan-minutes", type=float, default=0)
@@ -322,7 +324,7 @@ def main():
                     choices=["split", "centre", "blur", "stack"])
     ap.add_argument("--model", default="small",
                     help="(v1 compat; scan model)")
-    ap.add_argument("--out", default=str(HERE / "output-v3"))
+    ap.add_argument("--out", default=str(HERE / "output-v4"))
     ap.add_argument("--no-music", action="store_true")
     a = ap.parse_args()
     run(a.source, clips=a.clips, scan_minutes=a.scan_minutes,

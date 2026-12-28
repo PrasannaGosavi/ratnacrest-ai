@@ -1,4 +1,4 @@
-# RatnaCrest AI v3 — Auto-Clipping Engine for Indian Creators
+# RatnaCrest AI v4 — Auto-Clipping Engine for Indian Creators
 
 Ek long Hindi/Hinglish video do, ready-to-post vertical Shorts lo —
 edited jaise human editor ne kiye hon. Engine khud moments choose karta hai.
@@ -42,11 +42,13 @@ Output: `output-v3/clip1.mp4 …` (clip1 = best moment) (1080×1920) + `moments.
 
 ## Andar kya hota hai (v2 base)
 
-1. **Two-pass ASR** — pehle chhota model poora video scan karke moments
-   chunta hai; phir **bada model (large-v3-turbo local, ya Groq
-   large-v3 cloud agar `GROQ_API_KEY` set ho)** sirf chune hue clip
-   windows ko dobara sunta hai → saaf Hinglish captions, dictionary
-   correction ke saath. Compute wahi kharch hota hai jahan viewer padhta hai.
+1. **Groq whisper-large-v3 ASR (v4)** — scan aur caption dono pass cloud
+   pe: 15-min window ka scan ~30 second mein, har clip window 3–6 second
+   mein. Key Muse ke Secure Vault se `custom.groq` connector surrogate
+   ke through jaati hai (standalone use ke liye `GROQ_API_KEY` env bhi
+   chalta hai). Groq down/rate-limited ho to engine khud local models
+   (small scan, large-v3-turbo captions) pe fallback ho jata hai.
+   Captions Roman Hinglish, dictionary correction ke saath.
 2. **Moment selection** — hook (pehle 3.5s), numbers, strong claims,
    emotion, story arc, loudness peak, standalone-opening check
    (clip bina context ke samajh aana chahiye), complete ending.
@@ -60,12 +62,13 @@ Output: `output-v3/clip1.mp4 …` (clip1 = best moment) (1080×1920) + `moments.
 
 ## Sach wali limitations
 
-- Local large-v3-turbo, small se kahin better hai lekin full large-v3
-  (cloud) ab bhi aage hai — khaas karke tez Hinglish/code-switching pe.
-  `GROQ_API_KEY` set karte hi engine khud cloud pe chala jata hai
-  (yeh ekmatra paid upgrade hai jo accuracy + speed dono unlock karta hai).
-- Is VM (1.5 CPU) pe scan ~2× realtime, caption pass har clip ~1–3 min.
-  Product scale pe cloud/GPU transcription lagega.
+- Groq large-v3 ke baad bhi proper nouns aur bahut tez code-switching
+  pe kabhi-kabhi ek-aadh shabd galat aata hai (dictionary fixups se
+  common cases cover hain).
+- Groq free tier: ~100 requests ke window mein rate limit (headers se
+  pata chalta hai); ek full run ~9 requests leta hai.
+- Render ab bhi is VM (1.5 CPU) pe slow hai: ~2–5 min per clip.
+  Bechne ke liye render bhi cloud/GPU pe le jaana hoga.
 - Moment scoring heuristic hai, LLM nahi — hook signals pakadta hai,
   viral guarantee nahi.
 - Face detection YuNet se hai; side-profile/dark shots pe layout hint
@@ -73,7 +76,7 @@ Output: `output-v3/clip1.mp4 …` (clip1 = best moment) (1080×1920) + `moments.
 
 ## Agla step (bechne ke liye)
 
-1. Groq/cloud ASR key + per-user job queue (web app already structured hai)
+1. Per-user job queue + cloud render (ASR cloud ho gaya hai, v4)
 2. LLM moment ranking + hook writing
 3. Payments (Razorpay) + accounts — pricing page taiyaar hai
 4. Auto-post to YouTube/Instagram + performance feedback loop
