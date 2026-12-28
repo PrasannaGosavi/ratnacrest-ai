@@ -12,7 +12,7 @@ models (scan: small; caption: large-v3-turbo -> medium -> small).
 
 All output words are Roman Hinglish, dictionary-corrected, word-timestamped.
 """
-import json, os, re, subprocess, sys, time
+import hashlib, json, os, re, subprocess, sys, time
 from pathlib import Path
 
 from romanize import romanize_text, romanize_word, clean_word
@@ -494,7 +494,15 @@ def transcribe_scan(src, work, start_s, scan_s, model_name="small"):
     Groq large-v3 when reachable (clean transcript = better moment
     picking, seconds not minutes); local small model otherwise."""
     backend = "groq" if groq_available() else model_name
-    cache = Path(work) / f"transcript_{int(start_s)}_{int(scan_s)}_{backend}.json"
+    # Cache key must identify the SOURCE, not just the window — otherwise
+    # a different video with the same start/scan silently reuses the old
+    # transcript (bit us 2026-12-28: Raj Shamani run picked Parul moments).
+    sp = Path(src)
+    fp = hashlib.md5(
+        f"{sp.resolve()}|{sp.stat().st_size}|{int(sp.stat().st_mtime)}"
+        .encode()).hexdigest()[:10]
+    cache = Path(work) / (f"transcript_{fp}_{int(start_s)}_{int(scan_s)}"
+                          f"_{backend}.json")
     if cache.exists() and (Path(work) / (cache.name + ".done")).exists():
         print(f"[asr] scan cached: {cache.name}", flush=True)
         return json.loads(cache.read_text())
@@ -514,8 +522,8 @@ def transcribe_scan(src, work, start_s, scan_s, model_name="small"):
         except Exception as e:
             print(f"[asr] groq scan failed ({e}); local fallback",
                   flush=True)
-        cache = Path(work) / (f"transcript_{int(start_s)}_{int(scan_s)}"
-                               f"_{model_name}.json")
+        cache = Path(work) / (f"transcript_{fp}_{int(start_s)}"
+                               f"_{int(scan_s)}_{model_name}.json")
         if cache.exists() and (Path(work) / (cache.name + ".done")).exists():
             return json.loads(cache.read_text())
     wav = Path(work) / "audio16k.wav"
