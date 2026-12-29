@@ -1,0 +1,1 @@
+{"hook_type_weights":{"list":1.0,"mistake":1.0,"number":1.0,"plain":1.0,"question":1.0,"secret":1.0,"shock":1.0,"story":1.0},"measured_clips":0,"note":"Neutral priors. Weights move only when real views land in performance.jsonl and update-weights runs. No synthetic data in production weights.","stats":{},"updated":"2026-12-29"}

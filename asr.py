@@ -135,9 +135,21 @@ def _dist1(a, b):
 
 
 def correct_word(w):
-    """Clean one romanized word: fixups, then conservative vocab correction."""
+    """Clean one romanized word: learned fixes (L1), fixups, then
+    conservative vocab correction."""
     if not w or any(c.isdigit() for c in w):
         return w
+    try:
+        import learning
+        learned = learning.fix_word(w)
+        if learned:
+            punct = ""
+            while w and w[-1] in ".,!?।":
+                punct = w[-1] + punct
+                w = w[:-1]
+            return learned + punct
+    except Exception:
+        pass
     punct = ""
     while w and w[-1] in ".,!?।":
         punct = w[-1] + punct
@@ -157,6 +169,11 @@ def correct_word(w):
 
 
 def correct_text(text):
+    try:
+        import learning
+        text = learning.apply_caption_fixes(text)  # phrases first
+    except Exception:
+        pass
     return " ".join(correct_word(w) for w in text.split())
 
 

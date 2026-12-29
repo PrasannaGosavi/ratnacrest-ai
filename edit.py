@@ -376,7 +376,7 @@ def reframe_filter(layout, w, h, faces=None, zoom=1.0, tight=3.1,
 
 
 # ------------------------------------------------- keyword / number pops
-def add_keyword_pops(ass_path, cap_words):
+def add_keyword_pops(ass_path, cap_words, max_pops=4):
     """Rule 4 (B-roll on the noun), engine version: big Anton pop of the
     spoken number / strong word, matched to the word timing."""
     text = Path(ass_path).read_text(encoding="utf-8")
@@ -391,7 +391,7 @@ def add_keyword_pops(ass_path, cap_words):
     for w in cap_words:
         tok = w["w"].strip(".,!?।")
         is_num = any(c.isdigit() for c in tok)
-        if w["s"] < 3.6 or w["s"] - last < 4.0 or len(events) >= 4:
+        if w["s"] < 3.6 or w["s"] - last < 4.0 or len(events) >= max_pops:
             continue
         if is_num or tok.lower() in STRONG_WORDS:
             label = tok.upper()
@@ -422,13 +422,17 @@ CHORD_SETS = [
 
 
 def render_clip(src, segs, moment, idx, outdir, layout_hint, src_w, src_h,
-                work, hook, hook_gold, music=True):
-    """segs = pass-2 (caption-quality) segments covering the moment."""
+                work, hook, hook_gold, music=True, style=None):
+    """segs = pass-2 (caption-quality) segments covering the moment.
+    style = L3 learned profile (learning.style_profile); defaults
+    reproduce the pre-learning behaviour exactly."""
+    st = style or {}
     start, end = moment["start"], moment["end"]
     words = [w for s in segs for w in s["words"]
              if start - 0.3 <= w["s"] <= end + 0.3]
     words.sort(key=lambda w: w["s"])
-    keeps = keep_segments(words, start, end)
+    keeps = keep_segments(words, start, end,
+                          max_gap=st.get("silence_max_gap_s", 0.35))
     runs = layout_timeline(src, start, end, src_w, src_h, work,
                            hint=layout_hint)
     pieces = []
@@ -444,10 +448,11 @@ def render_clip(src, segs, moment, idx, outdir, layout_hint, src_w, src_h,
     # Rule 5: picture changes every ~2-3s — split long pieces at word
     # starts even when speech is dense (no silence to cut)
     split_pieces = []
+    punch_every = st.get("zoom_punch_every_s", 3.1)
     for p in pieces:
         cur = p["s"]
-        while p["e"] - cur > 4.4:
-            target = cur + 3.1
+        while p["e"] - cur > punch_every + 1.3:
+            target = cur + punch_every
             gap_at = min((w["s"] for w in words
                           if target - 1.2 < w["s"] < target + 1.2),
                          default=target, key=lambda t: abs(t - target))
@@ -462,16 +467,18 @@ def render_clip(src, segs, moment, idx, outdir, layout_hint, src_w, src_h,
                 if p["s"] <= w["s"] <= p["s"] + 1.0]
         emph = bool(head) and (head[0] in STRONG_WORDS
                                or any(c.isdigit() for c in head[0]))
-        # decent-size framing: face 38-45% of frame width, punch-in
-        # zooms around the face and is capped in reframe_filter
+        # decent-size framing around the LEARNED face-width target
+        # (L1 preferences / L3 style); punch zooms around the face
+        base_ff = st.get("face_width_target", 0.42)
+        zmax = st.get("zoom_punch_max", 1.06)
         if i == 0:
-            p["zoom"], p["face_frac"] = 1.05, 0.44
+            p["zoom"], p["face_frac"] = min(1.05, zmax), base_ff + 0.02
         elif emph:
-            p["zoom"], p["face_frac"] = 1.06, 0.45
+            p["zoom"], p["face_frac"] = zmax, base_ff + 0.03
         elif i % 2:
-            p["zoom"], p["face_frac"] = 1.0, 0.38
+            p["zoom"], p["face_frac"] = 1.0, max(0.34, base_ff - 0.04)
         else:
-            p["zoom"], p["face_frac"] = 1.03, 0.42
+            p["zoom"], p["face_frac"] = min(1.03, zmax), base_ff
     total_dur = sum(p["e"] - p["s"] for p in pieces)
     tmp = Path(work) / f"clip{idx}_pieces"
     tmp.mkdir(parents=True, exist_ok=True)
@@ -500,27 +507,32 @@ def render_clip(src, segs, moment, idx, outdir, layout_hint, src_w, src_h,
     cap_words = [{"w": w["w"], "s": round(remap_time(w["s"], keeps), 2),
                   "e": round(remap_time(w["e"], keeps), 2)} for w in words]
     cap_words = [w for w in cap_words if w["e"] > w["s"] + 0.05]
-    marginv = 260 if layout_hint == "stack" else 500  # bottom speaker chest, never over a face
+    marginv = 260 if layout_hint == "stack" else st.get(
+        "caption_marginv", 500)  # chest, never over a face
     ass = Path(outdir) / f"clip{idx}.ass"
     house_captions.make_ass(str(ass), cap_words, hook_text=hook.upper(),
                             hook_gold=(hook_gold.upper()
                                        if hook_gold else None),
-                            fontsize=62, marginv=marginv)
+                            fontsize=st.get("caption_fontsize", 62),
+                            marginv=marginv)
     _ass = ass.read_text(encoding="utf-8")
-    _ass = _ass.replace("Style: Hook,Anton,96,", "Style: Hook,Anton,86,")
+    _ass = _ass.replace("Style: Hook,Anton,96,",
+                        f"Style: Hook,Anton,{st.get('hook_fontsize', 86)},")
     _ass = _ass.replace("&HFFFFFF,&H44C1F4,&H000000,&H00000000,"
                         "-1,0,0,0,100,100,1,0,1,0,2,8,60,60,150,1",
                         "&HFFFFFF,&H44C1F4,&H000000,&H99000000,"
                         "-1,0,0,0,100,100,1,0,3,12,0,8,60,60,60,1")
     ass.write_text(_ass, encoding="utf-8")
-    pops = add_keyword_pops(ass, cap_words)
+    pops = add_keyword_pops(ass, cap_words,
+                            max_pops=st.get("keyword_pops_max", 4))
     out = Path(outdir) / f"clip{idx}.mp4"
     inputs = ["-i", str(joined)]
     if music:
         bed = tmp / "bed.wav"
         house_music.make_bed(str(bed), total_dur + 1,
                              CHORD_SETS[idx % len(CHORD_SETS)],
-                             seed=100 + idx * 7, bpm=92 + idx * 3)
+                             seed=100 + idx * 7,
+                             bpm=st.get("music_bpm", 92) + idx * 3)
         inputs += ["-i", str(bed)]
         afilter = ("[0:a]asplit=2[voice][key];"
                    "[1:a]volume=0.55[bed];"

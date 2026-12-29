@@ -1,0 +1,21 @@
+{
+ "face_width_target": 0.443,
+ "face_width_range": [
+  0.38,
+  0.55
+ ],
+ "face_cx_range": [
+  0.4,
+  0.6
+ ],
+ "clip_len_target_s": 46,
+ "hook_must_land_s": 3.5,
+ "reject_tag_counts": {
+  "framing": 3
+ },
+ "samples": {
+  "feedback": 9,
+  "approved": 6,
+  "rejected": 3
+ }
+}

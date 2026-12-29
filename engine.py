@@ -21,7 +21,10 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import asr
 import edit
+import learning
 from asr import correct_word
+
+_STYLE = learning.style_profile()  # L3: set per-run in run()
 
 # ---------------------------------------------------------------- ingest
 def ingest(src, work):
@@ -140,7 +143,10 @@ def score_window(segs, rms_mean=0.05, rms_sd=0.02):
     sig["garble"] = -14.0 * (len(_garbled) / max(len(_alpha), 1))
     lp = [s.get("logprob", -0.5) for s in segs]
     sig["confidence"] = (sum(lp) / len(lp) + 0.6) * 4
-    sig["length"] = -abs(dur - 45) * 0.08
+    sig["length"] = -abs(dur - _STYLE.get("clip_len_target_s", 45)) * 0.08
+    # L2: learned hook-type weight on the opening line
+    opening = " ".join(s["text"] for s in segs[:2])
+    sig["hook_learned"] = learning.hook_bonus(opening)
     return sum(sig.values()), sig
 
 
@@ -230,7 +236,14 @@ def make_hook(segs):
 
 # ---------------------------------------------------------------- main
 def run(source, clips=4, scan_minutes=0, start_minute=0, layout="stack",
-        out=None, music=True, progress=None):
+        out=None, music=True, progress=None, category=None,
+        creator=None):
+    global _STYLE
+    _STYLE = learning.style_profile(category, creator)
+    print(f"[learning] style={_STYLE.get('category')} "
+          f"len_target={_STYLE.get('clip_len_target_s')}s "
+          f"face_target={_STYLE.get('face_width_target')} "
+          f"hook_weights={learning.hook_weights()}", flush=True)
     def say(stage, pct, msg=""):
         print(f"[stage] {stage} {pct} {msg}", flush=True)
         if progress:
@@ -252,8 +265,11 @@ def run(source, clips=4, scan_minutes=0, start_minute=0, layout="stack",
         sys.exit("no speech found in scan window")
 
     say("moments", 40, "best moments chun raha hai")
-    candidates = sorted(pick_moments(segs, clips + 3),
-                        key=lambda c: -c["score"])  # spares if ASR loops
+    candidates = sorted(pick_moments(
+        segs, clips + 3,
+        min_dur=_STYLE.get("clip_len_min_s", 30),
+        max_dur=_STYLE.get("clip_len_max_s", 60)),
+        key=lambda c: -c["score"])  # spares if ASR loops
     backend = asr.caption_backend()
     print(f"[asr] caption backend: {backend}", flush=True)
     # Phase A: caption every clip first, then unload the ASR model so the
@@ -298,12 +314,15 @@ def run(source, clips=4, scan_minutes=0, start_minute=0, layout="stack",
             f"clip {idx} edit ho raha hai")
         out_path, stats, rt = edit.render_clip(
             src, cap_segs, m, idx, outdir, layout, w, h, work,
-            hook, gold, music=music)
+            hook, gold, music=music, style=_STYLE)
         print(f"           hook: {hook!r} asr={label} {stats} "
               f"rendered {rt:.0f}s -> {out_path}", flush=True)
         results.append({"clip": str(out_path), "start": m["start"],
                         "end": m["end"], "score": round(m["score"], 1),
                         "signals": m["signals"], "hook": hook,
+                        "hook_type": learning.classify_hook(hook),
+                        "category": _STYLE.get("category"),
+                        "creator": creator,
                         "asr": label, "edit": stats,
                         "text": " ".join(s["text"] for s in cap_segs)})
     (outdir / "moments.json").write_text(
@@ -326,10 +345,15 @@ def main():
                     help="(v1 compat; scan model)")
     ap.add_argument("--out", default=str(HERE / "output-v4"))
     ap.add_argument("--no-music", action="store_true")
+    ap.add_argument("--category", default=None,
+                    help="L3 style: teacher|podcaster|coach|finance|"
+                         "fitness|spiritual")
+    ap.add_argument("--creator", default=None,
+                    help="per-creator learned style memory")
     a = ap.parse_args()
     run(a.source, clips=a.clips, scan_minutes=a.scan_minutes,
         start_minute=a.start_minute, layout=a.layout, out=a.out,
-        music=not a.no_music)
+        music=not a.no_music, category=a.category, creator=a.creator)
 
 
 if __name__ == "__main__":
