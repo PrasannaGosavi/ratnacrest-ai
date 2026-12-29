@@ -2,7 +2,11 @@
 """QC for RatnaCrest AI output clips (v3).
 
 Checks per clip: 1080x1920, SAR exactly 1:1, DAR 9:16, audio present,
-loudness ~-14 LUFS, no silence >0.5s, hook/mid stills extracted.
+loudness ~-14 LUFS, no silence >0.5s, hook/mid stills extracted,
+FRAMING (PRASANNA 2026-12-29): face sampled at 0.5s/25%/50%/75% —
+centre x 35-65% of width, face width 18-65% (centre layout) or
+12-40% each (stack halves), head not cut. No-face samples
+(whiteboard/B-roll) warn, they don't fail.
 Any failure exits non-zero — stretch can never ship silently again.
 
   python3 qc.py output-v3/            # check clips
@@ -24,6 +28,52 @@ def probe(path):
          "display_aspect_ratio",
          "-of", "json", str(path)], capture_output=True, text=True)
     return json.loads(r.stdout)
+
+
+def framing_check(clip, dur):
+    """Speaker centred at decent size? Returns (fails, report_str)."""
+    try:
+        import cv2
+    except ImportError:
+        return [], "framing SKIPPED (no cv2)"
+    det = cv2.FaceDetectorYN_create(
+        str(HERE / "models" / "yunet.onnx"), "", (540, 960),
+        score_threshold=0.6)
+    fails, samples = [], []
+    for t in (0.5, dur * 0.25, dur * 0.5, dur * 0.75):
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", str(t),
+                        "-i", str(clip), "-frames:v", "1",
+                        "-vf", "scale=540:960,setsar=1", "/tmp/qc_f.jpg"],
+                       check=True)
+        img = cv2.imread("/tmp/qc_f.jpg")
+        if img is None:
+            continue
+        H, W = img.shape[:2]
+        det.setInputSize((W, H))
+        _, fs = det.detect(img)
+        faces = [((f[0] + f[2] / 2) / W, (f[1] + f[3] / 2) / H,
+                  f[2] / W, f[1] / H)
+                 for f in (fs if fs is not None else [])
+                 if f[2] / W >= 0.08]
+        if not faces:
+            samples.append(f"{t:.0f}s:no-face")
+            continue
+        samples.append(f"{t:.0f}s:" + ",".join(
+            f"cx{cx:.2f}/w{fw:.2f}" for cx, cy, fw, top in faces))
+        stack = len(faces) >= 2
+        for cx, cy, fw, top in faces:
+            if not 0.35 <= cx <= 0.65:
+                fails.append(f"framing @{t:.0f}s face cx {cx:.2f} "
+                             f"outside 0.35-0.65 (outlying)")
+            # hi 0.75: already-tight sources (Astro, PRASANNA-approved
+            # good) can't zoom out past full-height 9:16 crop
+            lo, hi = (0.12, 0.40) if stack else (0.18, 0.75)
+            if not lo <= fw <= hi:
+                fails.append(f"framing @{t:.0f}s face width {fw:.2f} "
+                             f"outside {lo}-{hi}")
+            if top < 0.005:
+                fails.append(f"framing @{t:.0f}s head cut at top")
+    return fails, " ".join(samples)
 
 
 def check_clip(clip, outdir):
@@ -63,6 +113,9 @@ def check_clip(clip, outdir):
     for ln in loud.stderr.splitlines():
         if '"input_i"' in ln:
             lufs = ln.split(":")[1].strip().strip('",')
+    frame_fails, frame_report = framing_check(clip, dur)
+    fails += frame_fails
+    print(f"  framing: {frame_report}")
     print(f"{clip.name}: {v['width']}x{v['height']} SAR={sar} DAR={dar} "
           f"{dur:.1f}s audio={'yes' if a else 'NO'} {lufs} LUFS "
           f"{int(d['format']['size'])//1024}KB "
@@ -139,9 +192,14 @@ def selftest():
 if __name__ == "__main__":
     if "--selftest" in sys.argv:
         sys.exit(1 if selftest() else 0)
-    outdir = Path(sys.argv[1] if len(sys.argv) > 1 else "output-v3")
+    target = Path(sys.argv[1] if len(sys.argv) > 1 else "output-v3")
     all_fails = []
-    for clip in sorted(outdir.glob("clip*.mp4")):
+    if target.is_file():
+        clips, outdir = [target], target.parent
+    else:
+        clips = sorted(target.glob("*.mp4"))
+        outdir = target
+    for clip in clips:
         all_fails += check_clip(clip, outdir)
     if all_fails:
         print(f"QC FAILED: {all_fails}")

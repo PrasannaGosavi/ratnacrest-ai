@@ -7,6 +7,14 @@ Style rules (from the 2026-12-06 Raj Shamani breakdown reel + PRASANNA's
   3. CAPTIONS THAT TALK — big low-centre captions, gold word highlight
   4. B-ROLL ON THE NOUN — number/keyword pops matched to spoken words
   5. THE ZOOM PUNCH — tight speaker close-ups, hard zoom cuts every 2-3s
+  6. SPEAKER CENTRED, DECENT SIZE (PRASANNA 2026-12-29, seeding clips):
+     face centre x 40-60% of frame, face width ~35-45% (centre layout),
+     head never cut, shoulders visible — medium close-up like the good
+     DesiPod/Avinash/Astro clips, never outlying at an edge, never tiny.
+     Face box is refreshed per piece (<=4s), not one median for a whole
+     run; zoom punches zoom AROUND THE FACE, not the frame centre.
+     No face (whiteboard / B-roll / graphic) -> content/blur layout,
+     never a stale crop carried over from an earlier shot.
 
 HARD RULE — NO STRETCH, EVER: every crop is computed FROM the target
 aspect ratio and every scale goes through _scale(), which raises if the
@@ -45,32 +53,61 @@ def _scale(crop_w, crop_h, out_w, out_h):
     return f"scale={out_w}:{out_h}:flags=lanczos,setsar=1"
 
 
-def _crop_box(w, h, target_ar, face=None, tight=3.1, min_h_frac=0.60):
-    """Largest/tight crop of exactly target_ar, centred on the face.
+def _crop_box(w, h, target_ar, face=None, tight=3.1, min_h_frac=0.60,
+              face_frac=None):
+    """Crop of exactly target_ar with the speaker CENTRED at decent size.
 
     face = (cx, cy, fw, fh) normalised, or None for centre crop.
-    tight = crop height as a multiple of face height (smaller = tighter
-    close-up). Returns (crop_w, crop_h, x, y) all even, inside frame.
+    face_frac = desired face width as a fraction of crop width
+    (0.35-0.45 = Raj Shamani medium close-up). Legacy `tight`
+    (crop height / face height) still works when face_frac is None.
+    Returns (crop_w, crop_h, x, y) all even, inside frame, with the
+    whole face inside the crop whenever the source allows it: if the
+    face sits near a source edge the crop WIDENS (zooms out) instead
+    of cutting the face or leaving it outlying at the frame edge.
     """
     if face:
-        crop_h = min(h, max(h * min_h_frac, face[3] * h * tight))
+        fw_px, fh_px = face[2] * w, face[3] * h
+        if face_frac:
+            crop_w = fw_px / face_frac
+            crop_h = crop_w / target_ar
+        else:
+            crop_h = fh_px * tight
+            crop_w = crop_h * target_ar
+        # decent-size clamps: never upscale a tiny crop into mush,
+        # never wider/taller than the source
+        crop_h = max(crop_h, h * min_h_frac)
+        crop_w = crop_h * target_ar
+        if crop_w > w:
+            crop_w, crop_h = w, w / target_ar
+        if crop_h > h:
+            crop_h, crop_w = h, h * target_ar
+        # face must fit with margin: widen (zoom out) if needed
+        need_w = fw_px * 1.35
+        if crop_w < need_w:
+            crop_w = min(w, need_w)
+            crop_h = min(h, crop_w / target_ar)
+            crop_w = crop_h * target_ar
     else:
         crop_h = h
-    crop_w = crop_h * target_ar
-    if crop_w > w:
-        crop_w, crop_h = w, w / target_ar
-    if crop_h > h:
-        crop_h, crop_w = h, h * target_ar
+        crop_w = crop_h * target_ar
+        if crop_w > w:
+            crop_w, crop_h = w, w / target_ar
     crop_w, crop_h = _even(crop_w), _even(crop_h)
-    # re-derive one side so aspect stays exact after even-rounding
     crop_w = _even(crop_h * target_ar)
     if crop_w > w:
         crop_w = _even(w)
         crop_h = _even(crop_w / target_ar)
+    if crop_h > h:
+        crop_h = _even(h)
+        crop_w = _even(crop_h * target_ar)
     if face:
         cx, cy = face[0] * w, face[1] * h
         x = cx - crop_w / 2
-        y = cy - crop_h * 0.36          # eyes on upper third, Shamani-style
+        # face centre on upper third, but keep headroom above the head
+        y = cy - crop_h * 0.36
+        head_top = cy - face[3] * h / 2
+        y = min(y, head_top - crop_h * 0.05)
     else:
         x, y = (w - crop_w) / 2, (h - crop_h) / 2
     x = int(min(max(x, 0), w - crop_w))
@@ -118,12 +155,40 @@ def remap_time(t, keeps):
 
 
 # ------------------------------------------------------------ face / shot
+def _content_box(img):
+    """Bounding box of non-background content (whiteboard writing,
+    graphic text), normalised (cx, cy, w, h), or None if the frame
+    is basically full-bleed content / empty."""
+    import cv2
+    import numpy as np
+    small = cv2.resize(img, (320, 180))
+    border = np.concatenate([small[0], small[-1], small[:, 0],
+                             small[:, -1]]).astype(int)
+    bg = np.median(border, axis=0)
+    diff = np.abs(small.astype(int) - bg).max(axis=2)
+    ys, xs = np.where(diff > 42)
+    if len(xs) < 60:
+        return None
+    x0, x1 = np.percentile(xs, 1), np.percentile(xs, 99)
+    y0, y1 = np.percentile(ys, 1), np.percentile(ys, 99)
+    bw, bh = (x1 - x0) / 320, (y1 - y0) / 180
+    if bw > 0.92 and bh > 0.85:
+        return None  # full-frame content: plain blur layout is right
+    return ((x0 + x1) / 640, (y0 + y1) / 360, bw, bh)
+
+
 def layout_timeline(src, start, end, src_w, src_h, work, hint="stack"):
     """Per-second layout + face boxes from YuNet detection.
 
-    Returns [(t0, t1, layout, faces)] in source time. faces is a dict
-    with normalised (cx, cy, fw, fh) boxes: 'left'/'right' for stack,
-    'single' for centre. Tiny detections (logos on mugs!) are filtered.
+    Returns [(t0, t1, layout, faces)] in source time, runs capped at
+    ~4s so the crop follows the speaker instead of one stale median
+    for a whole shot (the 2026-12-29 seeding bug: speaker drifted to
+    the frame edge). faces: normalised (cx, cy, fw, fh) boxes —
+    'left'/'right' for stack, 'single' for centre, 'content' for
+    no-face whiteboard/graphic shots. Tiny detections (logos on
+    mugs!) are filtered; the tracked speaker is the face nearest the
+    previous speaker position, so B-roll strangers don't steal the
+    crop. No face -> content/blur, never a carried-over crop.
     """
     try:
         import cv2
@@ -139,6 +204,7 @@ def layout_timeline(src, start, end, src_w, src_h, work, hint="stack"):
         str(HERE / "models" / "yunet.onnx"), "", (640, 360),
         score_threshold=0.7)
     decisions = []
+    prev_cx = None
     for i, fp in enumerate(sorted(frames_dir.glob("f*.jpg"))):
         img = cv2.imread(str(fp))
         if img is None:
@@ -156,96 +222,152 @@ def layout_timeline(src, start, end, src_w, src_h, work, hint="stack"):
         boxes.sort(key=lambda b: b[0])
         left = [b for b in boxes if b[0] < 0.45]
         right = [b for b in boxes if b[0] > 0.55]
-        if left and right:
+        big = max(boxes, key=lambda b: b[2] * b[3]) if boxes else None
+        # two real people, both reasonably sized -> stack; a small
+        # second face (B-roll / inset) must not force a split
+        if (left and right and big and left[0][2] > 0.35 * big[2]
+                and right[-1][2] > 0.35 * big[2]
+                and hint != "centre"):
             decisions.append((start + i, "stack",
                               {"left": left[0], "right": right[-1]}))
+            prev_cx = big[0]
         elif boxes:
-            big = max(boxes, key=lambda b: b[2] * b[3])
-            decisions.append((start + i, "centre", {"single": big}))
+            if prev_cx is not None:
+                near = [b for b in boxes
+                        if abs(b[0] - prev_cx) < 0.28
+                        and b[2] > 0.45 * big[2]]
+                speaker = (min(near, key=lambda b: abs(b[0] - prev_cx))
+                           if near else big)
+            else:
+                speaker = big
+            # tiny face = speaker is an inset / far away: show the
+            # whole frame (blur/content) instead of a mushy zoom
+            if speaker[2] < 0.055:
+                cb = _content_box(img)
+                decisions.append((start + i,
+                                  "content" if cb else "blur",
+                                  {"content": cb} if cb else {}))
+            else:
+                decisions.append((start + i, "centre",
+                                  {"single": speaker}))
+                prev_cx = speaker[0]
         else:
-            decisions.append((start + i, None, {}))
+            cb = _content_box(img)
+            if hint in ("split", "blur") and not cb:
+                decisions.append((start + i, hint, {}))
+            else:
+                decisions.append((start + i,
+                                  "content" if cb else "blur",
+                                  {"content": cb} if cb else {}))
     if not decisions:
         return [(start, end, hint, {})]
-    last_lay, last_faces = hint, {}
-    filled = []
-    for t, lay, faces in decisions:
-        if lay is None:
-            lay, faces = last_lay, last_faces
-        else:
-            last_lay, last_faces = lay, faces
-        filled.append([t, lay, faces])
-    runs = []
-    for t, lay, faces in filled:
-        if runs and runs[-1][2] == lay and t - runs[-1][1] <= 1.01:
-            runs[-1][1] = t + 1
-            runs[-1][3].append(faces)
-        else:
-            runs.append([t, t + 1, lay, [faces]])
-    clean = []
-    for r in runs:
-        if clean and r[1] - r[0] < 2:
-            clean[-1][1] = r[1]
-            clean[-1][3] += r[3]
-        else:
-            clean.append(r)
-
+    # smooth face positions over neighbours (no jitter), then build
+    # runs: split on layout change AND every ~4s for a fresh median
     def median_faces(face_list):
         out = {}
-        for key in ("left", "right", "single"):
-            vals = [f[key] for f in face_list if key in f]
+        for key in ("left", "right", "single", "content"):
+            vals = [f[key] for f in face_list if key in f and f[key]]
             if vals:
                 out[key] = tuple(sorted(v[i] for v in vals)[len(vals) // 2]
                                  for i in range(4))
         return out
 
-    return [(max(s, start), min(e, end), lay, median_faces(fl))
-            for s, e, lay, fl in clean if e > s]
+    runs = []
+    for t, lay, faces in decisions:
+        if (runs and runs[-1][2] == lay and t - runs[-1][1] <= 1.01
+                and runs[-1][1] - runs[-1][0] < 4):
+            runs[-1][1] = t + 1
+            runs[-1][3].append(faces)
+        else:
+            runs.append([t, t + 1, lay, [faces]])
+    # absorb <2s layout blips into the previous run (hard cuts only
+    # on real shot changes, not one-frame detection flicker)
+    clean = []
+    for r in runs:
+        if clean and r[1] - r[0] < 2 and r[2] != clean[-1][2]:
+            clean[-1][1] = r[1]
+            clean[-1][3] += [clean[-1][3][-1]] * len(r[3])
+        else:
+            clean.append(r)
+    return [(max(s_, start), min(e_, end), lay, median_faces(fl))
+            for s_, e_, lay, fl in clean if e_ > s_]
 
 
 # ------------------------------------------------------------ reframe
-def reframe_filter(layout, w, h, faces=None, zoom=1.0, tight=3.1):
+def reframe_filter(layout, w, h, faces=None, zoom=1.0, tight=3.1,
+                   face_frac=0.42):
     """Filtergraph producing [bg] 1080x1920 from [0:v].
 
     UNIFORM SCALING ONLY — every crop is derived from its output aspect
     ratio and checked by _scale(). Faces/logos can never distort.
+    Speaker is centred at decent size (face_frac of frame width);
+    the zoom punch zooms around the FACE, capped so the face never
+    exceeds ~58% of frame width.
     """
     faces = faces or {}
+    face_out = None  # (cx, cy) of main face in 1080x1920 output, 0-1
     if layout == "stack" and w > h:
-        # guest (right) on top, host (left) below — Shamani split style,
-        # each half a tight 9:8 close-up cropped AROUND that face
         parts = []
         for label, key in (("top", "right"), ("bot", "left")):
-            cw, ch, x, y = _crop_box(w, h, 1080 / 960,
-                                     faces.get(key), tight=tight)
+            f = faces.get(key)
+            cw, ch, x, y = _crop_box(w, h, 1080 / 960, f,
+                                     face_frac=0.30, min_h_frac=0.55)
             parts.append(f"[{label}0]crop={cw}:{ch}:{x}:{y},"
                          f"{_scale(cw, ch, 1080, 960)}[{label}]")
+            if key == "right" and f:
+                face_out = ((f[0] * w - x) / cw, (f[1] * h - y) / ch / 2)
         base = ("[0:v]split=2[top0][bot0];" + ";".join(parts) +
                 ";[top][bot]vstack=inputs=2,setsar=1[stk]")
-    elif layout == "blur":
+    elif layout in ("blur", "content"):
+        # no speaker face: whole frame / content region as a band in
+        # the upper-middle over a blurred backdrop — content big and
+        # readable, captions clear below it, never a tiny centred strip
+        cb = faces.get("content") if layout == "content" else None
+        if cb:
+            cw = min(w, max(cb[2] * w * 1.18, w * 0.42))
+            ch = min(h, max(cb[3] * h * 1.5, cw * 0.42))
+            x = int(min(max(cb[0] * w - cw / 2, 0), w - cw))
+            y = int(min(max(cb[1] * h - ch / 2, 0), h - ch))
+            fg = (f"[b]crop={_even(cw)}:{_even(ch)}:{x}:{y},"
+                  f"scale=1080:-2,setsar=1[fg]")
+        else:
+            fg = "[b]scale=1080:-2,setsar=1[fg]"
         base = ("[0:v]split=2[a][b];"
                 "[a]scale=1080:1920:force_original_aspect_ratio=increase,"
-                "crop=1080:1920,setsar=1,gblur=sigma=40[bg0];"
-                "[b]scale=1080:-2,setsar=1[fg];"
-                "[bg0][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[stk]")
+                "crop=1080:1920,setsar=1,gblur=sigma=40,"
+                "eq=brightness=-0.08[bg0];"
+                + fg +
+                r";[bg0][fg]overlay=(W-w)/2:max(240\,(H-h)*0.30),"
+                "setsar=1[stk]")
     elif layout == "split" and w > h:  # lecture: board top, speaker bottom
         cw, ch, x, y = _crop_box(w, h, 1080 / 800, None, min_h_frac=0.95)
         top = (f"[a]crop={cw}:{ch}:{x}:0,"
                f"{_scale(cw, ch, 1080, 800)}[top]")
         face = faces.get("single") or faces.get("left")
-        cw, ch, x, y = _crop_box(w, h, 1080 / 1120, face, tight=tight + 0.6)
+        cw, ch, x, y = _crop_box(w, h, 1080 / 1120, face,
+                                 face_frac=0.40, min_h_frac=0.55)
         bot = (f"[b]crop={cw}:{ch}:{x}:{y},"
                f"{_scale(cw, ch, 1080, 1120)}[bot]")
         base = ("[0:v]split=2[a][b];" + top + ";" + bot +
                 ";[top][bot]vstack=inputs=2,setsar=1[stk]")
-    else:  # centre: one speaker, tight full-frame close-up on the face
+    else:  # centre: one speaker, medium close-up centred on the face
         face = faces.get("single") or faces.get("right") or faces.get("left")
-        cw, ch, x, y = _crop_box(w, h, 9 / 16, face, tight=tight + 0.9,
-                                 min_h_frac=0.94)
+        cw, ch, x, y = _crop_box(w, h, 9 / 16, face,
+                                 face_frac=face_frac, min_h_frac=0.62)
         base = (f"[0:v]crop={cw}:{ch}:{x}:{y},"
                 f"{_scale(cw, ch, 1080, 1920)}[stk]")
+        if face:
+            face_out = ((face[0] * w - x) / cw, (face[1] * h - y) / ch)
+            # cap punch-in: face width after zoom <= ~58% of frame
+            zoom = min(zoom, 0.58 / max(face[2] * w / cw, 0.01))
     if zoom > 1.001:
         zw, zh = _even(1080 * zoom), _even(1920 * zoom)
-        zx, zy = (zw - 1080) // 2, int((zh - 1920) * 0.30)
+        if face_out:  # zoom around the face, keep it centred
+            zx = int(min(max(face_out[0] * zw - 540, 0), zw - 1080))
+            zy = int(min(max(face_out[1] * zh - 1920 * 0.36, 0),
+                         zh - 1920))
+        else:
+            zx, zy = (zw - 1080) // 2, int((zh - 1920) * 0.30)
         base += (f";[stk]{_scale(1080, 1920, zw, zh)},"
                  f"crop=1080:1920:{zx}:{zy},setsar=1[bg]")
     else:
@@ -340,14 +462,16 @@ def render_clip(src, segs, moment, idx, outdir, layout_hint, src_w, src_h,
                 if p["s"] <= w["s"] <= p["s"] + 1.0]
         emph = bool(head) and (head[0] in STRONG_WORDS
                                or any(c.isdigit() for c in head[0]))
+        # decent-size framing: face 38-45% of frame width, punch-in
+        # zooms around the face and is capped in reframe_filter
         if i == 0:
-            p["zoom"], p["tight"] = 1.10, 2.9
+            p["zoom"], p["face_frac"] = 1.05, 0.44
         elif emph:
-            p["zoom"], p["tight"] = 1.14, 2.8
+            p["zoom"], p["face_frac"] = 1.06, 0.45
         elif i % 2:
-            p["zoom"], p["tight"] = 1.0, 3.5
+            p["zoom"], p["face_frac"] = 1.0, 0.38
         else:
-            p["zoom"], p["tight"] = 1.07, 3.0
+            p["zoom"], p["face_frac"] = 1.03, 0.42
     total_dur = sum(p["e"] - p["s"] for p in pieces)
     tmp = Path(work) / f"clip{idx}_pieces"
     tmp.mkdir(parents=True, exist_ok=True)
@@ -356,7 +480,7 @@ def render_clip(src, segs, moment, idx, outdir, layout_hint, src_w, src_h,
     for i, p in enumerate(pieces):
         pf = tmp / f"p{i:02d}.mp4"
         fc = reframe_filter(p["layout"], src_w, src_h, p["faces"],
-                            p["zoom"], p["tight"])
+                            p["zoom"], face_frac=p.get("face_frac", 0.42))
         subprocess.run(
             ["ffmpeg", "-v", "error", "-y", "-ss", str(p["s"]),
              "-to", str(p["e"]), "-i", str(src),
