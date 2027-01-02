@@ -80,3 +80,32 @@ Output: `output-v3/clip1.mp4 …` (clip1 = best moment) (1080×1920) + `moments.
 2. LLM moment ranking + hook writing
 3. Payments (Razorpay) + accounts — pricing page taiyaar hai
 4. Auto-post to YouTube/Instagram + performance feedback loop
+
+## Pro sample style (2027-01-02, PRASANNA approved)
+
+Chris Hitchko declined a US sample as "just close-up + captions" —
+paid samples must visibly show the editing. Future seeding/sample
+batches use `pro_sample=True` (`edit.PRO_SAMPLE`, CLI `--pro-sample`):
+
+1. **Hook text banner** first 3.0s, Anton 92, gold keyword, dark pill.
+2. **Punch-in zoom** every ~2.4s alternating tight/wide (1.10 open,
+   1.16 emphasis/number beats, 1.08 mid, 1.0 wide), zoom around the
+   face, face-width capped — speaker stays centred, never cut.
+   Centre pieces use the `pro` layout: speaker upper 1080x1500 zone
+   at decent medium close-up, blurred extension below for
+   captions/cards (full 9:16 crop of landscape = huge face, no punch
+   room). Stack zoom capped 1.08.
+3. **Visual/stat cards** (`edit.add_visual_cards`) timed to the spoken
+   words they illustrate — explicit `visual_cards=[{match,label,sub}]`
+   from what is actually said, or auto number/strong-word cards.
+   No random stock/B-roll mismatch. Cards at y~1260, clear of chin,
+   hook and captions. No SFX, no watermark, fresh music bed,
+   captions house style, uniform scaling only.
+4. **Burned-in source captions**: pass `source_caption_band`
+   (CLI `--source-caption-band 0.21`) = bottom fraction of source to
+   exclude from every crop. Double-caption clip = hold, never send.
+
+Proof: Nathan Latka held clip remade 2027-01-02
+(`seeding-us2/remake_nathan_pro.py`, final-pro/) — double captions
+gone, +68% / $4.5M / COVID / Productivity tooling / SEO cards.
+Show PRASANNA first; email only on his count.

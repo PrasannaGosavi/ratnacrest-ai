@@ -23,7 +23,7 @@ crop aspect and output aspect differ. v2's stack layout cropped each
 faces, elliptical mug logo). That class of bug now fails loudly in code
 instead of shipping. setsar=1 is applied on every piece and final output.
 """
-import re, subprocess, sys, time
+import hashlib, re, subprocess, sys, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -36,6 +36,28 @@ FONTS = TOOLKIT / "fonts"
 STRONG_WORDS = {"galti", "galat", "important", "secret", "trick", "kabhi",
                 "hamesha", "sabse", "zaroor", "warning", "fail", "risk",
                 "dhyaan", "sach", "asli", "mushkil", "mehnat", "sapna"}
+
+# ------------------------------------------------------- PRO SAMPLE style
+# PRASANNA approved 2027-01-02 after Chris Hitchko declined a sample as
+# "just close-up + captions" (do-not-contact). A paid sample must SHOW
+# the editing: (1) hook text banner first 3s, (2) visible punch-in zoom
+# on emphasis beats (alternating tight/wide, zoom around the face so the
+# speaker stays centred), (3) graphic/stat cards timed to the spoken
+# words they illustrate — never random stock/B-roll mismatch.
+# House rules unchanged: centred speaker, uniform scaling only, captions
+# match speech on chest, fresh music bed, no watermark, no SFX.
+PRO_SAMPLE = {
+    "hook_dur_s": 3.0,          # hook banner on screen, first seconds
+    "hook_fontsize": 92,
+    "zoom_punch_every_s": 2.4,  # picture change cadence
+    "zoom_first": 1.10,         # opening punch
+    "zoom_emphasis": 1.16,      # number/strong-word beats
+    "zoom_mid": 1.08,           # alternate tight
+    "zoom_wide": 1.0,           # alternate wide (contrast makes punch read)
+    "zoom_stack_cap": 1.08,     # stack zooms whole frame: cap lower
+    "visual_cards_max": 5,
+    "visual_card_dur_s": 1.7,
+}
 
 
 # ------------------------------------------------- uniform-scale guard
@@ -295,7 +317,7 @@ def layout_timeline(src, start, end, src_w, src_h, work, hint="stack"):
 
 # ------------------------------------------------------------ reframe
 def reframe_filter(layout, w, h, faces=None, zoom=1.0, tight=3.1,
-                   face_frac=0.42):
+                   face_frac=0.42, caption_band=0.0):
     """Filtergraph producing [bg] 1080x1920 from [0:v].
 
     UNIFORM SCALING ONLY — every crop is derived from its output aspect
@@ -304,7 +326,21 @@ def reframe_filter(layout, w, h, faces=None, zoom=1.0, tight=3.1,
     the zoom punch zooms around the FACE, capped so the face never
     exceeds ~58% of frame width.
     """
-    faces = faces or {}
+    faces = dict(faces or {})
+    # Burned-in source captions: exclude the bottom caption_band fraction
+    # of the source from every crop (double-caption fix, Nathan Latka
+    # 2027-01-02). Face coords are renormalised to the usable area.
+    inp = "[0:v]"
+    prefix = ""
+    if caption_band and 0 < caption_band < 0.45:
+        usable_h = _even(h * (1.0 - caption_band))
+        keep = usable_h / h
+        faces = {k: ((v[0], v[1] / keep, v[2], v[3] / keep)
+                     if v else v) for k, v in faces.items()}
+        prefix = f"[0:v]crop={w}:{usable_h}:0:0,setsar=1[src];"
+        inp, h = "[src]", usable_h
+    if layout == "stack":
+        zoom = min(zoom, PRO_SAMPLE["zoom_stack_cap"])
     face_out = None  # (cx, cy) of main face in 1080x1920 output, 0-1
     if layout == "stack" and w > h:
         parts = []
@@ -316,7 +352,7 @@ def reframe_filter(layout, w, h, faces=None, zoom=1.0, tight=3.1,
                          f"{_scale(cw, ch, 1080, 960)}[{label}]")
             if key == "right" and f:
                 face_out = ((f[0] * w - x) / cw, (f[1] * h - y) / ch / 2)
-        base = ("[0:v]split=2[top0][bot0];" + ";".join(parts) +
+        base = (f"{inp}split=2[top0][bot0];" + ";".join(parts) +
                 ";[top][bot]vstack=inputs=2,setsar=1[stk]")
     elif layout in ("blur", "content"):
         # no speaker face: whole frame / content region as a band in
@@ -332,7 +368,7 @@ def reframe_filter(layout, w, h, faces=None, zoom=1.0, tight=3.1,
                   f"scale=1080:-2,setsar=1[fg]")
         else:
             fg = "[b]scale=1080:-2,setsar=1[fg]"
-        base = ("[0:v]split=2[a][b];"
+        base = (f"{inp}split=2[a][b];"
                 "[a]scale=1080:1920:force_original_aspect_ratio=increase,"
                 "crop=1080:1920,setsar=1,gblur=sigma=40,"
                 "eq=brightness=-0.08[bg0];"
@@ -348,13 +384,32 @@ def reframe_filter(layout, w, h, faces=None, zoom=1.0, tight=3.1,
                                  face_frac=0.40, min_h_frac=0.55)
         bot = (f"[b]crop={cw}:{ch}:{x}:{y},"
                f"{_scale(cw, ch, 1080, 1120)}[bot]")
-        base = ("[0:v]split=2[a][b];" + top + ";" + bot +
+        base = (f"{inp}split=2[a][b];" + top + ";" + bot +
                 ";[top][bot]vstack=inputs=2,setsar=1[stk]")
+    elif layout == "pro":
+        # PRO SAMPLE centre: speaker in upper 1080x1500 zone at decent
+        # medium close-up (a full 9:16 crop of a landscape source makes
+        # the face huge and leaves no room to punch in); lower zone is
+        # a blurred extension carrying captions + visual cards.
+        face = faces.get("single") or faces.get("right") or faces.get("left")
+        cw, ch, x, y = _crop_box(w, h, 1080 / 1500, face,
+                                 face_frac=face_frac, min_h_frac=0.80)
+        base = (f"{inp}split=2[a][b];"
+                f"[a]crop={cw}:{ch}:{x}:{y},"
+                f"{_scale(cw, ch, 1080, 1500)}[top];"
+                "[b]scale=1080:1920:force_original_aspect_ratio=increase,"
+                "crop=1080:1920,setsar=1,gblur=sigma=40,"
+                "eq=brightness=-0.02:saturation=1.15[bg0];"
+                "[bg0][top]overlay=0:0,setsar=1[stk]")
+        if face:
+            face_out = ((face[0] * w - x) / cw,
+                        (face[1] * h - y) / ch * 1500 / 1920)
+            zoom = min(zoom, 0.62 / max(face[2] * w / cw, 0.01))
     else:  # centre: one speaker, medium close-up centred on the face
         face = faces.get("single") or faces.get("right") or faces.get("left")
         cw, ch, x, y = _crop_box(w, h, 9 / 16, face,
                                  face_frac=face_frac, min_h_frac=0.62)
-        base = (f"[0:v]crop={cw}:{ch}:{x}:{y},"
+        base = (f"{inp}crop={cw}:{ch}:{x}:{y},"
                 f"{_scale(cw, ch, 1080, 1920)}[stk]")
         if face:
             face_out = ((face[0] * w - x) / cw, (face[1] * h - y) / ch)
@@ -372,7 +427,7 @@ def reframe_filter(layout, w, h, faces=None, zoom=1.0, tight=3.1,
                  f"crop=1080:1920:{zx}:{zy},setsar=1[bg]")
     else:
         base += ";[stk]null,setsar=1[bg]"
-    return base
+    return prefix + base
 
 
 # ------------------------------------------------- keyword / number pops
@@ -408,6 +463,66 @@ def add_keyword_pops(ass_path, cap_words, max_pops=4):
     return len(events)
 
 
+def add_visual_cards(ass_path, cap_words, cards=None, max_cards=None):
+    """PRO SAMPLE graphic layer: stat/keyword cards timed to the spoken
+    words they illustrate (B-roll-on-the-noun without stock mismatch).
+
+    cards: explicit [{match, label, sub?, dur?}] — match is a substring
+    of a spoken word (first occurrence wins); label/sub must come from
+    what is actually said, never invented. Without explicit cards, big
+    number/strong-word cards are auto-built from the transcript.
+    Cards sit lower frame (chest/blur zone, y~1260), clear of hook (top) and
+    captions (bottom) and the speaker's chin. Fade in/out. No SFX.
+    """
+    max_cards = max_cards or PRO_SAMPLE["visual_cards_max"]
+    text = Path(ass_path).read_text(encoding="utf-8")
+    style = ("Style: Card,Anton,132,&H44C1F4,&H44C1F4,&H000000,&H99000000,"
+             "-1,0,0,0,100,100,1,0,3,20,0,8,70,70,1260,1\n")
+    text = text.replace("[Events]", style + "\n[Events]", 1)
+
+    def ts(t):
+        return f"{int(t//3600)}:{int(t%3600//60):02d}:{t%60:05.2f}"
+
+    picks = []  # (start, label, sub, dur)
+    if cards:
+        for c in cards[:max_cards]:
+            m = str(c["match"]).lower()
+            hit = next((w for w in cap_words
+                        if m in w["w"].lower().strip(".,!?")), None)
+            if hit:
+                picks.append((hit["s"], str(c["label"]).upper(),
+                              str(c.get("sub", "")).upper(),
+                              float(c.get("dur",
+                                          PRO_SAMPLE["visual_card_dur_s"]))))
+    else:
+        last = -10.0
+        for w in cap_words:
+            tok = w["w"].strip(".,!?।")
+            is_num = any(ch.isdigit() for ch in tok)
+            if w["s"] - last < 4.0 or len(picks) >= max_cards:
+                continue
+            if is_num or tok.lower() in STRONG_WORDS:
+                label = (re.sub(r"[^0-9/%.]", "", tok) or tok.upper()) \
+                    if is_num else tok.upper()
+                picks.append((w["s"], label, "",
+                              PRO_SAMPLE["visual_card_dur_s"]))
+                last = w["s"]
+    events = []
+    for start, label, sub, dur in sorted(picks):
+        body = label
+        if sub:
+            body += r"\N{\fs46\1c&HFFFFFF&}" + sub
+        events.append(
+            f"Dialogue: 2,{ts(start)},{ts(start + dur)},Card,,0,0,0,,"
+            r"{\fad(80,140)}"
+            + body)
+    if events:
+        Path(ass_path).write_text(text.rstrip() + "\n" +
+                                  "\n".join(events) + "\n",
+                                  encoding="utf-8")
+    return len(events)
+
+
 # ------------------------------------------------------------ render
 CHORD_SETS = [
     [("C", 4, [0, 4, 7]), ("G", 3, [0, 4, 7]), ("A", 3, [0, 3, 7]),
@@ -422,7 +537,9 @@ CHORD_SETS = [
 
 
 def render_clip(src, segs, moment, idx, outdir, layout_hint, src_w, src_h,
-                work, hook, hook_gold, music=True, style=None):
+                work, hook, hook_gold, music=True, style=None,
+                pro_sample=False, source_caption_band=0.0,
+                visual_cards=None):
     """segs = pass-2 (caption-quality) segments covering the moment.
     style = L3 learned profile (learning.style_profile); defaults
     reproduce the pre-learning behaviour exactly."""
@@ -448,7 +565,8 @@ def render_clip(src, segs, moment, idx, outdir, layout_hint, src_w, src_h,
     # Rule 5: picture changes every ~2-3s — split long pieces at word
     # starts even when speech is dense (no silence to cut)
     split_pieces = []
-    punch_every = st.get("zoom_punch_every_s", 3.1)
+    punch_every = (PRO_SAMPLE["zoom_punch_every_s"] if pro_sample
+                   else st.get("zoom_punch_every_s", 3.1))
     for p in pieces:
         cur = p["s"]
         while p["e"] - cur > punch_every + 1.3:
@@ -460,6 +578,10 @@ def render_clip(src, segs, moment, idx, outdir, layout_hint, src_w, src_h,
             cur = gap_at
         split_pieces.append({**p, "s": cur})
     pieces = [p for p in split_pieces if p["e"] - p["s"] > 0.35]
+    if pro_sample:
+        for p in pieces:
+            if p["layout"] == "centre":
+                p["layout"] = "pro"
     # zoom punch: hook tightest, alternate tight/wide, emphasis tighter;
     # crop tightness also alternates so the reframe itself visibly cuts
     for i, p in enumerate(pieces):
@@ -471,7 +593,23 @@ def render_clip(src, segs, moment, idx, outdir, layout_hint, src_w, src_h,
         # (L1 preferences / L3 style); punch zooms around the face
         base_ff = st.get("face_width_target", 0.42)
         zmax = st.get("zoom_punch_max", 1.06)
-        if i == 0:
+        if pro_sample:
+            # visible punch-in: tight/wide contrast, emphasis tightest;
+            # reframe_filter zooms around the face + caps face width, so
+            # the speaker stays centred and never cut
+            if i == 0:
+                p["zoom"], p["face_frac"] = (PRO_SAMPLE["zoom_first"],
+                                             base_ff + 0.03)
+            elif emph:
+                p["zoom"], p["face_frac"] = (PRO_SAMPLE["zoom_emphasis"],
+                                             base_ff + 0.05)
+            elif i % 2:
+                p["zoom"], p["face_frac"] = (PRO_SAMPLE["zoom_wide"],
+                                             max(0.34, base_ff - 0.04))
+            else:
+                p["zoom"], p["face_frac"] = (PRO_SAMPLE["zoom_mid"],
+                                             base_ff + 0.01)
+        elif i == 0:
             p["zoom"], p["face_frac"] = min(1.05, zmax), base_ff + 0.02
         elif emph:
             p["zoom"], p["face_frac"] = zmax, base_ff + 0.03
@@ -487,7 +625,8 @@ def render_clip(src, segs, moment, idx, outdir, layout_hint, src_w, src_h,
     for i, p in enumerate(pieces):
         pf = tmp / f"p{i:02d}.mp4"
         fc = reframe_filter(p["layout"], src_w, src_h, p["faces"],
-                            p["zoom"], face_frac=p.get("face_frac", 0.42))
+                            p["zoom"], face_frac=p.get("face_frac", 0.42),
+                            caption_band=source_caption_band)
         subprocess.run(
             ["ffmpeg", "-v", "error", "-y", "-ss", str(p["s"]),
              "-to", str(p["e"]), "-i", str(src),
@@ -506,32 +645,41 @@ def render_clip(src, segs, moment, idx, outdir, layout_hint, src_w, src_h,
     # captions remapped onto the cut timeline — big, low-centre (Rule 3)
     cap_words = [{"w": w["w"], "s": round(remap_time(w["s"], keeps), 2),
                   "e": round(remap_time(w["e"], keeps), 2)} for w in words]
-    cap_words = [w for w in cap_words if w["e"] > w["s"] + 0.05]
-    marginv = 260 if layout_hint == "stack" else st.get(
-        "caption_marginv", 500)  # chest, never over a face
+    # TinyASR gives many words a 0.04s span; never drop a spoken word
+    for w in cap_words:
+        w["e"] = max(w["e"], round(w["s"] + 0.08, 2))
+    cap_words = [w for w in cap_words if w["e"] > w["s"]]
+    marginv = 240 if pro_sample else (260 if layout_hint == "stack"
+                                      else st.get("caption_marginv", 500))
     ass = Path(outdir) / f"clip{idx}.ass"
-    house_captions.make_ass(str(ass), cap_words, hook_text=hook.upper(),
-                            hook_gold=(hook_gold.upper()
-                                       if hook_gold else None),
-                            fontsize=st.get("caption_fontsize", 62),
-                            marginv=marginv)
+    house_captions.make_ass(
+        str(ass), cap_words, hook_text=hook.upper(),
+        hook_gold=(hook_gold.upper() if hook_gold else None),
+        hook_dur=(PRO_SAMPLE["hook_dur_s"] if pro_sample else 3.2),
+        fontsize=st.get("caption_fontsize", 62), marginv=marginv)
     _ass = ass.read_text(encoding="utf-8")
     _ass = _ass.replace("Style: Hook,Anton,96,",
-                        f"Style: Hook,Anton,{st.get('hook_fontsize', 86)},")
+                        "Style: Hook,Anton,"
+                        f"{max(st.get('hook_fontsize', 86), PRO_SAMPLE['hook_fontsize']) if pro_sample else st.get('hook_fontsize', 86)},")
     _ass = _ass.replace("&HFFFFFF,&H44C1F4,&H000000,&H00000000,"
                         "-1,0,0,0,100,100,1,0,1,0,2,8,60,60,150,1",
                         "&HFFFFFF,&H44C1F4,&H000000,&H99000000,"
                         "-1,0,0,0,100,100,1,0,3,12,0,8,60,60,60,1")
     ass.write_text(_ass, encoding="utf-8")
-    pops = add_keyword_pops(ass, cap_words,
-                            max_pops=st.get("keyword_pops_max", 4))
+    if pro_sample:
+        pops = add_visual_cards(ass, cap_words, cards=visual_cards)
+    else:
+        pops = add_keyword_pops(ass, cap_words,
+                                max_pops=st.get("keyword_pops_max", 4))
     out = Path(outdir) / f"clip{idx}.mp4"
     inputs = ["-i", str(joined)]
     if music:
         bed = tmp / "bed.wav"
         house_music.make_bed(str(bed), total_dur + 1,
                              CHORD_SETS[idx % len(CHORD_SETS)],
-                             seed=100 + idx * 7,
+                             seed=(100 + idx * 7 +
+                                   (int(hashlib.md5(hook.encode()).hexdigest()[:6],16) % 997
+                                    if pro_sample else 0)),
                              bpm=st.get("music_bpm", 92) + idx * 3)
         inputs += ["-i", str(bed)]
         afilter = ("[0:a]asplit=2[voice][key];"
@@ -575,5 +723,7 @@ def render_clip(src, segs, moment, idx, outdir, layout_hint, src_w, src_h,
              "zooms": [p["zoom"] for p in pieces], "keyword_pops": pops,
              "raw_dur": round(end - start, 1),
              "cut_dur": round(float(total_dur), 1),
-             "silence_removed": round(float((end - start) - total_dur), 1)}
+             "silence_removed": round(float((end - start) - total_dur), 1),
+             "pro_sample": pro_sample,
+             "source_caption_band": source_caption_band}
     return out, stats, time.time() - t0
